@@ -19,8 +19,10 @@ if (args[0] === 'models') {
 }
 
 const stdin = fs.readFileSync(0, 'utf8');
+const settingsIndex = args.indexOf('--settings');
+const settings = settingsIndex === -1 ? null : JSON.parse(fs.readFileSync(args[settingsIndex + 1], 'utf8'));
 if (logPath) {
-  fs.writeFileSync(logPath, JSON.stringify({ args, cwd: process.cwd(), stdin }));
+  fs.writeFileSync(logPath, JSON.stringify({ args, cwd: process.cwd(), stdin, settings }));
 }
 
 const review = {

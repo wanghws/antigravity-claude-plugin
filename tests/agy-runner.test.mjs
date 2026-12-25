@@ -67,8 +67,8 @@ test('agy-runner: buildAgyArgs streams the prompt via stdin and omits unset mode
     '--add-dir',
     '/tmp/dir-b',
   ]);
-  const override = buildAgyArgs({ schemaPath: '/s.json', model: 'gemini-x', effort: 'high' });
-  assert.deepEqual(override.slice(-4), ['--model', 'gemini-x', '--effort', 'high']);
+  const override = buildAgyArgs({ schemaPath: '/s.json', model: 'gemini-x', effort: 'high', settingsPath: '/s/set.json' });
+  assert.deepEqual(override.slice(-6), ['--model', 'gemini-x', '--effort', 'high', '--settings', '/s/set.json']);
   assert.deepEqual(JSON.parse(buildStreamInput('hi "there"')), {
     event: 'user',
     message: { content: 'hi "there"' },
@@ -108,7 +108,20 @@ test('agy-runner: runAgyReview sends the prompt on stdin and decodes split UTF-8
   const log = JSON.parse(fs.readFileSync(logPath, 'utf8'));
   assert.deepEqual(JSON.parse(log.stdin).message.content, 'Review "this" > now 中文');
   assert.equal(log.args.includes('-p'), false);
+  assert.deepEqual(log.settings, { permissions: { deny: ['write_file(*)', 'command(*)'] } });
   assert.deepEqual(log.args.slice(-2), ['--add-dir', '/tmp/dir-a']);
+});
+
+test('agy-runner: writes, commands, and secret paths are denied through a temporary settings file', async (t) => {
+  const { tmp, logPath } = withFakeEnv(t, 'ok');
+  await runAgyReview({ ...reviewOptions(tmp), deniedReadPaths: ['/repo/.env', '/repo/key with space.pem'] });
+  const log = JSON.parse(fs.readFileSync(logPath, 'utf8'));
+  assert.deepEqual(log.settings, {
+    permissions: {
+      deny: ['write_file(*)', 'command(*)', 'read_file(/repo/.env)', 'read_file(/repo/key with space.pem)'],
+    },
+  });
+  assert.equal(fs.existsSync(log.args[log.args.indexOf('--settings') + 1]), false);
 });
 
 test('agy-runner: a timed-out or failed result is an error, not an empty review', async (t) => {

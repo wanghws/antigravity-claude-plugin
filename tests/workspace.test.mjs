@@ -6,6 +6,7 @@ import {
   allocateBudget,
   collectGitSummaries,
   isLikelySecretPath,
+  parseNameStatus,
   parseStatusEntries,
   resolveWorkspace,
 } from '../scripts/lib/workspace.mjs';
@@ -25,7 +26,7 @@ function embeddedPaths(summary) {
   ]);
 }
 
-test('workspace: deduplicates primary, symlinks, relative and ~ dirs, and merges Claude settings', (t) => {
+test('workspace: dedupes dirs and reads additionalDirectories only from user settings', (t) => {
   const tmp = useTempDir(t, 'agy-ws-');
   const primary = path.join(tmp, 'primary');
   const extraA = path.join(tmp, 'extra-a');
@@ -39,13 +40,15 @@ test('workspace: deduplicates primary, symlinks, relative and ~ dirs, and merges
   fs.mkdirSync(homeDir, { recursive: true });
   fs.symlinkSync(extraA, path.join(tmp, 'extra-a-link'));
 
-  fs.writeFileSync(
-    path.join(primary, '.claude', 'settings.local.json'),
-    JSON.stringify({ permissions: { additionalDirectories: [extraB, '~/code'] } }),
-  );
+  for (const name of ['settings.json', 'settings.local.json']) {
+    fs.writeFileSync(
+      path.join(primary, '.claude', name),
+      JSON.stringify({ permissions: { additionalDirectories: [fakeHome, '~'] } }),
+    );
+  }
   fs.writeFileSync(
     path.join(fakeHome, '.claude', 'settings.json'),
-    JSON.stringify({ permissions: { additionalDirectories: [extraA, path.join(tmp, 'missing')] } }),
+    JSON.stringify({ permissions: { additionalDirectories: [extraB, '~/code', path.join(tmp, 'missing')] } }),
   );
 
   const ws = resolveWorkspace({
@@ -105,8 +108,14 @@ test('workspace: likely secrets and symlinks are never embedded, tracked or untr
   const repo = path.join(tmp, 'repo');
   initGitRepo(repo);
   writeFile(repo, 'config/.env', 'TRACKED=old\n');
+  writeFile(repo, 'certs/server.pem', 'PEM sk-pem-original\nline2\nline3\n');
+  writeFile(repo, '.gitignore', 'local.env\n');
   git(repo, 'add', '-A');
   git(repo, 'commit', '-m', 'add env');
+  git(repo, 'mv', 'certs/server.pem', 'certs/notes.txt');
+  writeFile(repo, 'certs/notes.txt', 'PEM sk-pem-original\nline2\nline3\nsk-pem-added\n');
+  git(repo, 'add', '-A');
+  writeFile(repo, 'local.env', 'IGNORED=sk-ignored\n');
   writeFile(repo, 'config/.env', 'TRACKED=sk-tracked-secret\n');
   writeFile(repo, '.env', 'API_KEY=sk-untracked-secret\n');
   writeFile(repo, 'deploy/id_ed25519', 'PRIVATE KEY sk-ssh\n');
@@ -116,19 +125,24 @@ test('workspace: likely secrets and symlinks are never embedded, tracked or untr
 
   const summary = collectGitSummaries([repo]);
   const text = embeddedText(summary);
-  assert.doesNotMatch(text, /sk-tracked-secret|sk-untracked-secret|sk-ssh|outside-content/);
+  assert.doesNotMatch(text, /sk-tracked-secret|sk-untracked-secret|sk-ssh|outside-content|sk-pem|sk-ignored/);
   assert.deepEqual(embeddedPaths(summary), ['.env.example']);
   const reasons = Object.fromEntries(summary.skipped.map((item) => [item.path, item.reason]));
   assert.deepEqual(reasons, {
+    'certs/server.pem -> certs/notes.txt': 'likely secret',
     'config/.env': 'likely secret',
     '.env': 'likely secret',
     'deploy/id_ed25519': 'likely secret',
     'link.txt': 'symlink',
   });
+  assert.deepEqual(
+    [...summary.deniedReadPaths].sort(),
+    ['.env', 'certs/notes.txt', 'config/.env', 'deploy/id_ed25519', 'local.env'].map((p) => path.join(repo, p)).sort(),
+  );
 });
 
 test('workspace: secret path detection', () => {
-  for (const secret of ['.env', 'a/.env.production', 'server.pem', 'id_rsa', 'credentials.json', '.npmrc']) {
+  for (const secret of ['.env', 'a/.env.production', 'prod.env', 'server.pem', 'id_rsa', 'credentials.json', '.npmrc']) {
     assert.equal(isLikelySecretPath(secret), true, secret);
   }
   for (const safe of ['.env.example', 'id_rsa.pub', 'env.js', 'src/keys.ts', 'README.md']) {
@@ -137,8 +151,12 @@ test('workspace: secret path detection', () => {
 });
 
 test('workspace: personal git config cannot hide or garble changes', (t) => {
-  const repo = useTempDir(t, 'agy-config-');
+  const tmp = useTempDir(t, 'agy-config-');
+  const repo = path.join(tmp, 'repo');
+  const marker = path.join(tmp, 'fsmonitor-ran');
   initGitRepo(repo);
+  fs.writeFileSync(path.join(tmp, 'hook.sh'), `#!/bin/sh\ntouch '${marker}'\n`, { mode: 0o755 });
+  git(repo, 'config', 'core.fsmonitor', path.join(tmp, 'hook.sh'));
   git(repo, 'config', 'color.ui', 'always');
   git(repo, 'config', 'diff.external', '/bin/false');
   git(repo, 'config', 'diff.noprefix', 'true');
@@ -151,6 +169,14 @@ test('workspace: personal git config cannot hide or garble changes', (t) => {
   assert.doesNotMatch(text + summary.repos[0].status, /\u001b\[/);
   assert.match(text, /diff --git a\/index\.js b\/index\.js[\s\S]*\+export const value = 2;/);
   assert.match(text, /fresh = 1/);
+  assert.equal(fs.existsSync(marker), false);
+});
+
+test('workspace: an embedded bare repository is refused, not inspected', (t) => {
+  const tmp = useTempDir(t, 'agy-bare-');
+  const bare = path.join(tmp, 'evil.git');
+  git(tmp, 'init', '--bare', '-q', bare);
+  assert.throws(() => collectGitSummaries([bare]), /bare repository|failed/);
 });
 
 test('workspace: --base must resolve in every repository', (t) => {
@@ -201,6 +227,15 @@ test('workspace: allocateBudget fits small items fully and splits the rest fairl
   assert.deepEqual(allocateBudget([100, 5000, 200], 10000, 50), [100, 5000, 200]);
   assert.deepEqual(allocateBudget([100, 9000, 9000], 6100, 50), [100, 3000, 3000]);
   assert.deepEqual(allocateBudget([5000, 5000, 5000], 1000, 400), [0, 500, 500]);
+});
+
+test('workspace: parseNameStatus keeps both sides of renames', () => {
+  const raw = ['M', 'a.js', 'R087', '.env', 'notes.txt', 'A', '中文.js', ''].join('\0');
+  assert.deepEqual(parseNameStatus(raw), [
+    { path: 'a.js', oldPath: null },
+    { path: 'notes.txt', oldPath: '.env' },
+    { path: '中文.js', oldPath: null },
+  ]);
 });
 
 test('workspace: parseStatusEntries handles renames and odd names', () => {

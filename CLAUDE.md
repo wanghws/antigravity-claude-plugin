@@ -25,7 +25,7 @@ There is no build or lint step. `AGY_BIN` overrides the `agy` binary and `AGY_CL
 2. **`scripts/agy-review.mjs`** builds the prompt, validates the review against the schema, and formats markdown/JSON. Its libs:
    - `lib/args.mjs` — per-command flag whitelists, `--args-stdin` tokenizing (quotes only at token boundaries, so apostrophes stay literal), Go-style `--timeout` durations.
    - `lib/prefs.mjs` — `resolveModelAndEffort` is side-effect free and returns a `change`; callers run `applyPrefsChange` only after success (review) or after model validation (setup). Precedence: `--inherit-agy` > CLI flags > remembered prefs > agy's own last setting. `--model` alone resets saved effort. `~/.gemini/antigravity-cli/settings.json` is read for display only, never written.
-   - `lib/workspace.mjs` — resolves and dedupes dirs, then `collectGitSummaries` gathers per-repo status, stats, per-file diffs and untracked contents, skips likely-secret files and symlinks, and fits everything into one global character budget (`allocateBudget`: small files whole, the rest split fairly). Truncated and skipped files are returned so they can be listed in the prompt and the report's Warnings.
+   - `lib/workspace.mjs` — resolves and dedupes dirs (`additionalDirectories` only from `~/.claude/settings.json`; repo-controlled `.claude/settings*.json` is deliberately ignored), then `collectGitSummaries` gathers per-repo status, stats, per-file diffs and untracked contents, skips likely-secret files and symlinks, and fits everything into one global character budget (`allocateBudget`: small files whole, the rest split fairly). Truncated and skipped files are returned so they can be listed in the prompt and the report's Warnings.
    - `lib/agy-runner.mjs` — spawns `agy` with the prompt on stdin and parses the final `event: "result"` line.
 
 ### Contract with agy
@@ -33,11 +33,14 @@ There is no build or lint step. `AGY_BIN` overrides the `agy` binary and `AGY_CL
 Verified against the installed `agy`; changing one piece usually means changing the others:
 
 - Invocation: `--mode plan --input-format stream-json --output-format stream-json --json-schema <schema>`; stdin carries one line `{"event":"user","message":{"content":"<prompt>"}}`. The prompt never goes in argv, which avoids per-argument length limits.
-- No `--settings` permission override. By default headless agy can read inside its workspace (`cwd` + `--add-dir`) and **denies reads outside it, which ends the turn with `status: SUCCESS` but no `structured_output`**. That is why repo roots of subdirectory workspaces are added as extra `--add-dir`s, and why a missing or schema-invalid `structured_output` is always a failure.
+- No allow-rule override. By default headless agy can read inside its workspace (`cwd` + `--add-dir`) and **denies reads outside it, which ends the turn with `status: SUCCESS` but no `structured_output`**. That is why repo roots of subdirectory workspaces are added as extra `--add-dir`s, and why a missing or schema-invalid `structured_output` is always a failure.
+- Every run passes a temporary `--settings` file denying `write_file(*)` and `command(*)`. Plan mode alone is not enough: the agent can call `exit_plan_mode` on its own, and the user's saved agy allow rules would then let writes and commands through. Deny beats an allow for the same target.
+- Likely-secret files (tracked, untracked, gitignored, or renamed from a secret name) are added to that file as `read_file(<absolute path>)` deny rules. Only exact paths work; agy ignores `**` globs in these rules. A deny-rule hit does not end the turn. Session rules merge with the user's saved rules instead of replacing them.
 - A run succeeds only if `status === 'SUCCESS'`, there is no `finished_reason` (`print_timeout`, `interrupted`, `error`), and the exit code is 0.
 - When signed out, agy fails fast with `authentication required` on stderr and in `result.error`. Auth detection must match agy's actual phrases, not bare words like `login`.
 - The agent cannot run commands, so all git context is pre-computed in Node and embedded in the prompt. New context the reviewer needs belongs in `workspace.mjs`.
-- Git calls use `GIT_OPTIONAL_LOCKS=0`, `core.quotepath=off`, `--no-color --no-ext-diff --no-textconv` with explicit prefixes, and `status --porcelain=v1 -z --untracked-files=all`, so user config cannot alter or hide output. Git failures throw instead of being treated as "no changes".
+- Git calls use `GIT_OPTIONAL_LOCKS=0`, `-c core.quotepath=off -c core.fsmonitor=false -c safe.bareRepository=explicit`, `--no-color --no-ext-diff --no-textconv --submodule=short` with explicit prefixes, `diff --name-status -z` (both sides of renames), and `status --porcelain=v1 -z --untracked-files=all`. This way repo or user config can neither run commands nor alter or hide output. Git failures throw instead of being treated as "no changes".
+- Repository content in the prompt is marked as untrusted data, and file paths are JSON-encoded.
 - Do not add `--disable-slash-commands`.
 
 ### Behavior worth knowing

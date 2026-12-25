@@ -11,7 +11,15 @@ const MAX_UNTRACKED_READS = 200;
 const MIN_EMBED_CHARS = 800;
 export const DEFAULT_CONTENT_BUDGET = 160000;
 
-const DIFF_FLAGS = ['--no-color', '--no-ext-diff', '--no-textconv', '--src-prefix=a/', '--dst-prefix=b/'];
+const GIT_SAFETY_CONFIG = ['-c', 'core.quotepath=off', '-c', 'core.fsmonitor=false', '-c', 'safe.bareRepository=explicit'];
+const DIFF_FLAGS = [
+  '--no-color',
+  '--no-ext-diff',
+  '--no-textconv',
+  '--submodule=short',
+  '--src-prefix=a/',
+  '--dst-prefix=b/',
+];
 const PATCH_HEADER = /^diff --(?:git|cc|combined) /;
 
 const SECRET_BASENAMES = new Set([
@@ -27,6 +35,7 @@ const SECRET_BASENAMES = new Set([
 ]);
 const SECRET_PATTERNS = [
   /^\.env(?:\..+)?$/,
+  /\.env$/,
   /\.(?:pem|key|p8|p12|pfx|jks|keystore|kdbx|ppk|tfvars)$/,
   /^id_(?:rsa|dsa|ecdsa|ed25519)(?:[._-].*)?$/,
   /^(?:credentials|secrets?)\.(?:json|ya?ml|toml|ini)$/,
@@ -69,17 +78,8 @@ function readAdditionalDirsFromFile(filePath) {
   }
 }
 
-export function readClaudeAdditionalDirs(primaryCwd, homeDir = os.homedir()) {
-  const candidates = [
-    path.join(primaryCwd, '.claude', 'settings.local.json'),
-    path.join(primaryCwd, '.claude', 'settings.json'),
-    path.join(homeDir, '.claude', 'settings.json'),
-  ];
-  const collected = [];
-  for (const filePath of candidates) {
-    collected.push(...readAdditionalDirsFromFile(filePath));
-  }
-  return collected;
+export function readClaudeAdditionalDirs(homeDir = os.homedir()) {
+  return readAdditionalDirsFromFile(path.join(homeDir, '.claude', 'settings.json'));
 }
 
 export function resolveWorkspace({
@@ -103,7 +103,7 @@ export function resolveWorkspace({
     throw new Error(`Primary workspace directory does not exist or is inaccessible: ${cwd}`);
   }
 
-  const settingsDirs = includeClaudeSettings ? readClaudeAdditionalDirs(primaryCwd, homeDir) : [];
+  const settingsDirs = includeClaudeSettings ? readClaudeAdditionalDirs(homeDir) : [];
   const rawCandidates = [...addDirs, ...settingsDirs];
   const seen = new Set([primaryCwd]);
   const addedDirs = [];
@@ -152,7 +152,7 @@ export function isPathInside(child, parent) {
 }
 
 function execGit(dir, args) {
-  return execFileSync('git', ['-c', 'core.quotepath=off', '-C', dir, ...args], {
+  return execFileSync('git', [...GIT_SAFETY_CONFIG, '-C', dir, ...args], {
     encoding: 'utf8',
     timeout: GIT_TIMEOUT_MS,
     maxBuffer: GIT_MAX_BUFFER,
@@ -267,23 +267,58 @@ function formatStatus(entries) {
     .join('\n');
 }
 
+export function parseNameStatus(raw) {
+  const fields = raw.split('\0');
+  const entries = [];
+  let i = 0;
+  while (i < fields.length) {
+    const status = fields[i];
+    if (!status) {
+      i += 1;
+    } else if (/^[RC]/.test(status)) {
+      entries.push({ path: fields[i + 2], oldPath: fields[i + 1] });
+      i += 3;
+    } else {
+      entries.push({ path: fields[i + 1], oldPath: null });
+      i += 2;
+    }
+  }
+  return entries.filter((entry) => entry.path);
+}
+
 function collectPatchFiles(topLevel, rangeArgs) {
-  const names = splitNul(runGit(topLevel, ['diff', '--name-only', '-z', ...DIFF_FLAGS, ...rangeArgs]));
-  if (names.length === 0) {
+  const entries = parseNameStatus(
+    runGit(topLevel, ['diff', '--name-status', '-z', ...DIFF_FLAGS, ...rangeArgs]),
+  );
+  if (entries.length === 0) {
     return [];
   }
   const patch = runGit(topLevel, ['diff', ...DIFF_FLAGS, ...rangeArgs]).replace(/\n$/, '');
   const chunks = patch.split(/\n(?=diff --(?:git|cc|combined) )/);
-  if (chunks.length === names.length && chunks.every((chunk) => PATCH_HEADER.test(chunk))) {
-    return names.map((name, index) => ({ path: name, text: chunks[index] }));
+  if (chunks.length === entries.length && chunks.every((chunk) => PATCH_HEADER.test(chunk))) {
+    return entries.map((entry, index) => ({ ...entry, text: chunks[index] }));
   }
-  return names.map((name) => ({
-    path: name,
-    text: runGit(topLevel, ['diff', ...DIFF_FLAGS, ...rangeArgs, '--', `:(literal)${name}`]).replace(
-      /\n$/,
-      '',
-    ),
-  }));
+  return entries.map((entry) => {
+    const pathspecs = [entry.oldPath, entry.path].filter(Boolean).map((name) => `:(literal)${name}`);
+    return {
+      ...entry,
+      text: runGit(topLevel, ['diff', ...DIFF_FLAGS, ...rangeArgs, '--', ...pathspecs]).replace(/\n$/, ''),
+    };
+  });
+}
+
+function listSecretFiles(topLevel) {
+  const visible = splitNul(runGit(topLevel, ['ls-files', '-z', '--cached', '--others', '--exclude-standard']));
+  const ignored = splitNul(
+    runGit(topLevel, ['ls-files', '-z', '--others', '--ignored', '--exclude-standard', '--directory']),
+  );
+  const secrets = new Set();
+  for (const relPath of [...visible, ...ignored]) {
+    if (!relPath.endsWith('/') && isLikelySecretPath(relPath)) {
+      secrets.add(path.join(topLevel, relPath));
+    }
+  }
+  return secrets;
 }
 
 function readUntrackedFile(topLevel, relPath) {
@@ -373,6 +408,7 @@ function inspectRepo(topLevel, base) {
     base: base || null,
     statusEntries,
     sections,
+    secretFiles: listSecretFiles(topLevel),
   };
 }
 
@@ -402,8 +438,14 @@ export function collectGitSummaries(
   for (const repo of repoMap.values()) {
     for (const section of repo.sections) {
       for (const file of section.files) {
-        if (isLikelySecretPath(file.path)) {
-          skipped.push({ repo: repo.root, path: file.path, section: section.label, reason: 'likely secret' });
+        if (isLikelySecretPath(file.path) || (file.oldPath && isLikelySecretPath(file.oldPath))) {
+          skipped.push({
+            repo: repo.root,
+            path: file.oldPath ? `${file.oldPath} -> ${file.path}` : file.path,
+            section: section.label,
+            reason: 'likely secret',
+          });
+          repo.secretFiles.add(path.join(repo.root, file.path));
         } else {
           candidates.push({ repo: repo.root, section: section.label, path: file.path, text: file.text, clipped: false });
         }
@@ -475,5 +517,7 @@ export function collectGitSummaries(
     };
   });
 
-  return { repos, nonGitDirs, truncated, skipped };
+  const deniedReadPaths = Array.from(repoMap.values()).flatMap((repo) => Array.from(repo.secretFiles));
+
+  return { repos, nonGitDirs, truncated, skipped, deniedReadPaths };
 }

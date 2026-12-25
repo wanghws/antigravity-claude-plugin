@@ -1,3 +1,6 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { spawn } from 'node:child_process';
 
 const AUTH_ERROR_PATTERN =
@@ -15,6 +18,7 @@ export function buildAgyArgs({
   model = null,
   effort = null,
   timeout = '300s',
+  settingsPath = null,
 }) {
   const args = [
     '--mode',
@@ -36,12 +40,23 @@ export function buildAgyArgs({
   if (typeof effort === 'string' && effort.trim()) {
     args.push('--effort', effort.trim());
   }
+  if (settingsPath) {
+    args.push('--settings', settingsPath);
+  }
   for (const dir of addedDirs) {
     if (typeof dir === 'string' && dir.trim()) {
       args.push('--add-dir', dir.trim());
     }
   }
   return args;
+}
+
+export function buildReviewSettings(deniedReadPaths = []) {
+  return {
+    permissions: {
+      deny: ['write_file(*)', 'command(*)', ...deniedReadPaths.map((filePath) => `read_file(${filePath})`)],
+    },
+  };
 }
 
 export function buildStreamInput(prompt) {
@@ -215,14 +230,24 @@ export async function runAgyReview({
   effort = null,
   timeout = '300s',
   timeoutMs = 300000,
+  deniedReadPaths = [],
   bin = process.env.AGY_BIN || 'agy',
 }) {
-  const args = buildAgyArgs({ schemaPath, addedDirs, model, effort, timeout });
-  const { code, signal, stdout, stderr } = await runCommand(bin, args, {
-    cwd: primaryCwd,
-    input: buildStreamInput(prompt),
-    timeoutMs: timeoutMs + HARD_TIMEOUT_GRACE_MS,
-  });
+  const settingsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-review-'));
+  let outcome;
+  try {
+    const settingsPath = path.join(settingsDir, 'settings.json');
+    fs.writeFileSync(settingsPath, JSON.stringify(buildReviewSettings(deniedReadPaths)), { mode: 0o600 });
+    const args = buildAgyArgs({ schemaPath, addedDirs, model, effort, timeout, settingsPath });
+    outcome = await runCommand(bin, args, {
+      cwd: primaryCwd,
+      input: buildStreamInput(prompt),
+      timeoutMs: timeoutMs + HARD_TIMEOUT_GRACE_MS,
+    });
+  } finally {
+    fs.rmSync(settingsDir, { recursive: true, force: true });
+  }
+  const { code, signal, stdout, stderr } = outcome;
 
   const result = parseAgyStreamOutput(stdout);
   if (!result) {

@@ -101,9 +101,14 @@ test('cli: report warns about secrets and partially collected workspaces', (t) =
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /Not sent to the reviewer, likely secret \(1\): \.env/);
   assert.match(result.stdout, /Not a git repository, changes were not collected: /);
-  const prompt = JSON.parse(agyLog().stdin).message.content;
+  const log = agyLog();
+  const prompt = JSON.parse(log.stdin).message.content;
   assert.doesNotMatch(prompt, /sk-should-not-leak/);
-  assert.match(prompt, /- \.env \[untracked\] \(likely secret\)/);
+  assert.match(prompt, /- "\.env" \[untracked\] \(likely secret\)/);
+  assert.match(prompt, /untrusted data under review/);
+  assert.deepEqual(log.settings, {
+    permissions: { deny: ['write_file(*)', 'command(*)', `read_file(${path.join(repo, '.env')})`] },
+  });
 });
 
 test('cli: setup validates models before saving and reports unknown auth honestly', (t) => {
