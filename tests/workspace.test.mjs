@@ -137,7 +137,7 @@ test('workspace: likely secrets and symlinks are never embedded, tracked or untr
     'link.txt': 'symlink',
   });
   assert.deepEqual(
-    [...summary.secretDiffPaths].sort(),
+    [...summary.secretPaths].sort(),
     ['.env', 'certs/notes.txt', 'certs/server.pem', 'config/.env', 'deploy/id_ed25519'].map((p) => path.join(repo, p)).sort(),
   );
 });
@@ -157,7 +157,7 @@ test('workspace: a file renamed from a secret stays hidden in later sections', (
     summary.skipped.map((item) => `${item.section}:${item.path}`).sort(),
     ['staged:.env -> notes.txt', 'unstaged:notes.txt'],
   );
-  assert.ok(summary.secretDiffPaths.includes(path.join(repo, 'notes.txt')));
+  assert.ok(summary.secretPaths.includes(path.join(repo, 'notes.txt')));
 });
 
 test('workspace: secret scan covers ignored dirs, nested repos, and non-git dirs', (t) => {
@@ -177,13 +177,56 @@ test('workspace: secret scan covers ignored dirs, nested repos, and non-git dirs
   const scan = scanSecretFiles([repo, path.join(repo, 'vendor'), plain]);
   assert.deepEqual(scan.paths.sort(), [
     path.join(plain, 'keys/server.pem'),
+    path.join(repo, '.git/config'),
+    path.join(repo, 'link-dir/.env'),
     path.join(repo, 'private/deep/prod.env'),
     path.join(repo, 'vendor/inner/.env'),
+    path.join(repo, 'vendor/inner/.git/config'),
+    path.join(tmp, 'linked/.env'),
   ].sort());
   assert.deepEqual(scan.incomplete, []);
 
   const capped = scanSecretFiles([repo, plain], { maxEntries: 3 });
-  assert.deepEqual(capped.incomplete, [repo, plain]);
+  assert.deepEqual(capped.incomplete, [repo]);
+});
+
+test('workspace: secret scan resolves symlinks, survives cycles, and finds linked git configs', (t) => {
+  const tmp = useTempDir(t, 'agy-links-');
+  const repo = path.join(tmp, 'repo');
+  initGitRepo(repo);
+  writeFile(repo, 'config/.env', 'X=1\n');
+  fs.symlinkSync(path.join(repo, 'config/.env'), path.join(repo, 'notes.txt'));
+  fs.symlinkSync(repo, path.join(repo, 'loop'));
+  writeFile(repo, '.git/modules/sub/config', '[core]\n');
+  writeFile(repo, 'sub/.git', 'gitdir: ../.git/modules/sub\n');
+  git(repo, 'worktree', 'add', '-q', '-b', 'wt', path.join(tmp, 'wt'));
+
+  const scan = scanSecretFiles([repo]);
+  for (const expected of ['notes.txt', 'config/.env', '.git/config', '.git/modules/sub/config', 'loop/config/.env']) {
+    assert.ok(scan.paths.includes(path.join(repo, expected)), expected);
+  }
+  assert.deepEqual(scan.incomplete, []);
+
+  const worktreeScan = scanSecretFiles([path.join(tmp, 'wt')]);
+  assert.ok(worktreeScan.paths.includes(path.join(repo, '.git/config')));
+});
+
+test('workspace: secret content moved outside git or pasted elsewhere is withheld', (t) => {
+  const repo = useTempDir(t, 'agy-moved-');
+  initGitRepo(repo);
+  writeFile(repo, '.env', 'API_KEY=sk-moved-secret\nDB=postgres://u:p@h/db\n');
+  git(repo, 'add', '-A');
+  git(repo, 'commit', '-m', 'env');
+  fs.renameSync(path.join(repo, '.env'), path.join(repo, 'notes.txt'));
+  fs.appendFileSync(path.join(repo, 'notes.txt'), 'EXTRA=1\n');
+  writeFile(repo, 'index.js', 'export const value = 1;\n// API_KEY=sk-moved-secret\n// DB=postgres://u:p@h/db\n');
+  writeFile(repo, 'other.js', 'export const other = 1;\n');
+
+  const summary = collectGitSummaries([repo]);
+  assert.doesNotMatch(embeddedText(summary), /sk-moved-secret/);
+  assert.match(embeddedText(summary), /other = 1/);
+  assert.ok(summary.secretPaths.includes(path.join(repo, 'notes.txt')));
+  assert.ok(summary.secretPaths.includes(path.join(repo, 'index.js')));
 });
 
 test('workspace: secret path detection', () => {

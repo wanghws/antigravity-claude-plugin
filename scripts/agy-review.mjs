@@ -408,7 +408,7 @@ async function handleReview(options, positionals) {
     effort: prefResult.effort,
     timeout: options.timeout,
     timeoutMs: options.timeoutMs,
-    deniedReadPaths: Array.from(new Set([...secretScan.paths, ...gitSummary.secretDiffPaths])),
+    deniedReadPaths: Array.from(new Set([...secretScan.paths, ...gitSummary.secretPaths])),
   });
 
   const review = validateReview(result.structuredOutput);

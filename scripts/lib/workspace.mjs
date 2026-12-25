@@ -152,20 +152,91 @@ export function isPathInside(child, parent) {
   return relative === '' || (!relative.startsWith('..') && !path.isAbsolute(relative));
 }
 
+function tryRealpath(filePath) {
+  try {
+    return fs.realpathSync(filePath);
+  } catch {
+    return null;
+  }
+}
+
+function readCommonDir(gitDir) {
+  try {
+    return path.resolve(gitDir, fs.readFileSync(path.join(gitDir, 'commondir'), 'utf8').trim());
+  } catch {
+    return null;
+  }
+}
+
+function readGitDirPointer(gitFile) {
+  try {
+    const match = fs.readFileSync(gitFile, 'utf8').match(/^gitdir:\s*(.+?)\s*$/m);
+    return match ? path.resolve(path.dirname(gitFile), match[1]) : null;
+  } catch {
+    return null;
+  }
+}
+
+function collectGitConfigPaths(gitEntry, addPath) {
+  let gitDir = gitEntry;
+  try {
+    if (!fs.statSync(gitEntry).isDirectory()) {
+      gitDir = readGitDirPointer(gitEntry);
+    }
+  } catch {
+    return;
+  }
+  if (!gitDir) {
+    return;
+  }
+  const dirs = [gitDir, readCommonDir(gitDir)].filter(Boolean);
+  const modulesStack = [];
+  for (const dir of dirs) {
+    for (const name of ['config', 'config.worktree']) {
+      if (fs.existsSync(path.join(dir, name))) {
+        addPath(path.join(dir, name));
+      }
+    }
+    modulesStack.push(path.join(dir, 'modules'));
+  }
+  while (modulesStack.length > 0) {
+    const dir = modulesStack.pop();
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      const fullPath = path.join(dir, entry.name);
+      if (entry.isDirectory() && entry.name !== 'objects') {
+        modulesStack.push(fullPath);
+      } else if (entry.isFile() && (entry.name === 'config' || entry.name === 'config.worktree')) {
+        addPath(fullPath);
+      }
+    }
+  }
+}
+
 export function scanSecretFiles(dirs, { maxEntries = SECRET_SCAN_MAX_ENTRIES } = {}) {
   const unique = Array.from(new Set(dirs));
   const roots = unique.filter((dir) => !unique.some((other) => other !== dir && isPathInside(dir, other)));
   const found = new Set();
   const incomplete = [];
-  let visited = 0;
-  for (const root of roots) {
-    if (visited >= maxEntries) {
-      incomplete.push(root);
-      continue;
+  const addPath = (filePath) => {
+    found.add(filePath);
+    const realPath = tryRealpath(filePath);
+    if (realPath) {
+      found.add(realPath);
     }
-    const stack = [root];
-    while (stack.length > 0 && visited < maxEntries) {
-      const dir = stack.pop();
+  };
+
+  for (const root of roots) {
+    let visited = 0;
+    const stack = [{ dir: root, followed: [] }];
+    const aliasStack = [];
+    while ((stack.length > 0 || aliasStack.length > 0) && visited <= maxEntries) {
+      const { dir, followed } = stack.length > 0 ? stack.pop() : aliasStack.pop();
       let entries;
       try {
         entries = fs.readdirSync(dir, { withFileTypes: true });
@@ -178,16 +249,33 @@ export function scanSecretFiles(dirs, { maxEntries = SECRET_SCAN_MAX_ENTRIES } =
           break;
         }
         const fullPath = path.join(dir, entry.name);
-        if (entry.isDirectory()) {
-          if (entry.name !== '.git') {
-            stack.push(fullPath);
+        if (entry.name === '.git') {
+          collectGitConfigPaths(fullPath, addPath);
+        } else if (entry.isSymbolicLink()) {
+          let realPath;
+          let stat;
+          try {
+            realPath = fs.realpathSync(fullPath);
+            stat = fs.statSync(realPath);
+          } catch {
+            continue;
           }
+          if (stat.isDirectory()) {
+            if (!followed.includes(realPath)) {
+              aliasStack.push({ dir: fullPath, followed: [...followed, realPath] });
+            }
+          } else if (isLikelySecretPath(entry.name) || isLikelySecretPath(realPath)) {
+            found.add(fullPath);
+            found.add(realPath);
+          }
+        } else if (entry.isDirectory()) {
+          stack.push({ dir: fullPath, followed });
         } else if (isLikelySecretPath(entry.name)) {
-          found.add(fullPath);
+          addPath(fullPath);
         }
       }
     }
-    if (stack.length > 0 || visited > maxEntries) {
+    if (stack.length > 0 || aliasStack.length > 0 || visited > maxEntries) {
       incomplete.push(root);
     }
   }
@@ -467,6 +555,40 @@ function collectSecretTaintedPaths(repo) {
   return tainted;
 }
 
+function listRepoSecretFiles(topLevel) {
+  return splitNul(runGit(topLevel, ['ls-files', '-z', '--cached', '--others', '--exclude-standard']))
+    .filter((relPath) => isLikelySecretPath(relPath))
+    .map((relPath) => path.join(topLevel, relPath));
+}
+
+function readDeletedSecretLines(repo, tainted) {
+  const secrets = [];
+  for (const entry of repo.statusEntries) {
+    if (!entry.xy.includes('D') || !tainted.has(entry.path)) {
+      continue;
+    }
+    const spec = entry.xy[0] === 'D' ? `HEAD:${entry.path}` : `:${entry.path}`;
+    let content;
+    try {
+      content = execGit(repo.root, ['cat-file', 'blob', spec]);
+    } catch {
+      continue;
+    }
+    const lines = content
+      .split('\n')
+      .map((line) => line.trim())
+      .filter(Boolean);
+    if (lines.length > 0) {
+      secrets.push(lines);
+    }
+  }
+  return secrets;
+}
+
+function containsDeletedSecret(text, deletedSecrets) {
+  return deletedSecrets.some((lines) => lines.every((line) => text.includes(line)));
+}
+
 export function collectGitSummaries(
   allDirs,
   { base = null, contentBudget = DEFAULT_CONTENT_BUDGET } = {},
@@ -489,16 +611,23 @@ export function collectGitSummaries(
 
   const candidates = [];
   const skipped = [];
-  const secretDiffPaths = [];
+  const secretPaths = [];
   let untrackedReads = 0;
   for (const repo of repoMap.values()) {
     const tainted = collectSecretTaintedPaths(repo);
+    const deletedSecrets = readDeletedSecretLines(repo, tainted);
+    secretPaths.push(...listRepoSecretFiles(repo.root));
     for (const relPath of tainted) {
-      secretDiffPaths.push(path.join(repo.root, relPath));
+      secretPaths.push(path.join(repo.root, relPath));
     }
     for (const section of repo.sections) {
       for (const file of section.files) {
-        if (tainted.has(file.path) || (file.oldPath && tainted.has(file.oldPath))) {
+        if (
+          tainted.has(file.path) ||
+          (file.oldPath && tainted.has(file.oldPath)) ||
+          containsDeletedSecret(file.text, deletedSecrets)
+        ) {
+          secretPaths.push(path.join(repo.root, file.path));
           skipped.push({
             repo: repo.root,
             path: file.oldPath ? `${file.oldPath} -> ${file.path}` : file.path,
@@ -526,6 +655,11 @@ export function collectGitSummaries(
       const read = readUntrackedFile(repo.root, entry.path);
       if (read.skip) {
         skipped.push({ repo: repo.root, path: entry.path, section: 'untracked', reason: read.skip });
+        continue;
+      }
+      if (containsDeletedSecret(read.text, deletedSecrets)) {
+        skipped.push({ repo: repo.root, path: entry.path, section: 'untracked', reason: 'likely secret' });
+        secretPaths.push(path.join(repo.root, entry.path));
         continue;
       }
       candidates.push({ repo: repo.root, section: 'untracked', path: entry.path, text: read.text, clipped: read.clipped });
@@ -576,5 +710,5 @@ export function collectGitSummaries(
     };
   });
 
-  return { repos, nonGitDirs, truncated, skipped, secretDiffPaths };
+  return { repos, nonGitDirs, truncated, skipped, secretPaths: Array.from(new Set(secretPaths)) };
 }

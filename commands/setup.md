@@ -2,6 +2,7 @@
 description: Check Antigravity CLI (agy) status, inspect or update default model/effort preferences for /agy:review.
 argument-hint: "[--model <name>] [--effort <level>] [--inherit-agy] [--list-models]"
 allowed-tools: Bash(node:*)
+disable-model-invocation: true
 ---
 
 Check the local Antigravity CLI (`agy`) installation, authentication status, and `/agy:review` model/effort preferences.

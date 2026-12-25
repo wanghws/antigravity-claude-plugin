@@ -20,7 +20,7 @@ There is no build or lint step. `AGY_BIN` overrides the `agy` binary and `AGY_CL
 
 ## Architecture
 
-1. **Slash commands** (`commands/*.md`) are prompts for Claude, not code. They pass the user's `$ARGUMENTS` through a quoted heredoc to `--args-stdin` so the shell never parses user text, and `review.md` tells Claude to forward every session `--add-dir` and use a 600000 ms Bash timeout. Plugin manifests live in `.claude-plugin/`.
+1. **Slash commands** (`commands/*.md`) are prompts for Claude, not code. They set `disable-model-invocation: true` so only the user can trigger them, never injected content via Claude. They pass the user's `$ARGUMENTS` through a quoted heredoc to `--args-stdin` so the shell never parses user text, and `review.md` tells Claude to forward every session `--add-dir` and use a 600000 ms Bash timeout. Plugin manifests live in `.claude-plugin/`.
 
 2. **`scripts/agy-review.mjs`** builds the prompt, validates the review against the schema, and formats markdown/JSON. Its libs:
    - `lib/args.mjs` — per-command flag whitelists, `--args-stdin` tokenizing (quotes only at token boundaries, so apostrophes stay literal), Go-style `--timeout` durations.
@@ -35,7 +35,11 @@ Verified against the installed `agy`; changing one piece usually means changing 
 - Invocation: `--mode plan --input-format stream-json --output-format stream-json --json-schema <schema>`; stdin carries one line `{"event":"user","message":{"content":"<prompt>"}}`. The prompt never goes in argv, which avoids per-argument length limits.
 - No allow-rule override. By default headless agy can read inside its workspace (`cwd` + `--add-dir`) and **denies reads outside it, which ends the turn with `status: SUCCESS` but no `structured_output`**. That is why repo roots of subdirectory workspaces are added as extra `--add-dir`s, and why a missing or schema-invalid `structured_output` is always a failure.
 - Every run passes a temporary `--settings` file denying `write_file(*)` and `command(*)`. Plan mode alone is not enough: the agent can call `exit_plan_mode` on its own, and the user's saved agy allow rules would then let writes and commands through. Deny beats an allow for the same target.
-- That file also gets `read_file(<absolute path>)` deny rules for likely-secret files. They come from `scanSecretFiles`, a bounded filesystem walk over every directory agy can read: gitignored, nested-repo, and non-git dirs included, `.git` and symlinked dirs skipped. If the walk hits its cap, the report warns. Paths taint-tracked through renames across diff sections are added too (`collectSecretTaintedPaths`). Only exact paths work; agy ignores `**` globs in these rules. A deny-rule hit does not end the turn. Session rules merge with the user's saved rules instead of replacing them.
+- That file also gets `read_file(<absolute path>)` deny rules for likely-secret files, collected from several sources:
+  - `scanSecretFiles`: a filesystem walk over every directory agy can read, with a per-root entry budget. It covers gitignored, nested-repo, and non-git dirs. Symlinks are resolved (link and real path both denied, cycle-safe, alias dirs walked after real ones). `.git` is not descended into, but its `config` files are denied, including submodule `modules/**` and worktree `commondir`. If the walk hits its budget, the report warns instead of aborting.
+  - Uncapped `git ls-files` secret names per repo.
+  - Rename taint across diff sections (`collectSecretTaintedPaths`).
+  - Any diff or untracked file that contains every line of a deleted secret file. Only exact paths work; agy ignores `**` globs in these rules. A deny-rule hit does not end the turn. Session rules merge with the user's saved rules instead of replacing them.
 - A run succeeds only if `status === 'SUCCESS'`, there is no `finished_reason` (`print_timeout`, `interrupted`, `error`), and the exit code is 0.
 - When signed out, agy fails fast with `authentication required` on stderr and in `result.error`. Auth detection must match agy's actual phrases, not bare words like `login`.
 - The agent cannot run commands, so all git context is pre-computed in Node and embedded in the prompt. New context the reviewer needs belongs in `workspace.mjs`.

@@ -2,6 +2,7 @@
 description: Run a read-only Antigravity (agy) code review on the current workspace and all --add-dir directories, inheriting your last model and thinking effort.
 argument-hint: "[--base <ref>] [--model <name>] [--effort <level>] [--once] [--inherit-agy] [--timeout <duration>] [focus]"
 allowed-tools: Bash(node:*)
+disable-model-invocation: true
 ---
 
 Run a headless, read-only Antigravity CLI (`agy`) code review using the plugin companion script.

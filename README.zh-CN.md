@@ -60,5 +60,5 @@ node scripts/agy-review.mjs review --cwd /path/to/primary --add-dir /path/to/sec
 
 - 本插件仅调用用户本机未修改的官方 `agy` CLI 及其本地登录态。
 - 不读取、提取或中转任何 OAuth 令牌或凭证，不将 `agy` 改造为裸模型代理。
-- `.env`、私钥、`.npmrc` 等疑似密钥文件和软链接不会发送给模型，只在报告中列出文件名。审查前会扫描审查代理可读的所有目录（包括被 `.gitignore` 忽略的目录、嵌套仓库与非 git 目录），把找到的密钥文件以精确路径加入 `agy` 的 `read_file` 禁止规则，审查代理无法读取。
+- `.env`、私钥、`.npmrc` 等疑似密钥文件和软链接不会发送给模型，只在报告中列出文件名。审查前会扫描审查代理可读的所有目录（包括被 `.gitignore` 忽略的目录、嵌套仓库、非 git 目录、软链接目标，以及可能含令牌的 `.git/config`），把找到的密钥文件以精确路径加入 `agy` 的 `read_file` 禁止规则，审查代理无法读取。
 - 插件自身仅将非敏感的 `model` 与 `effort` 偏好保存在 `~/.config/agy-claude-plugin/prefs.json`（可通过 `AGY_CLAUDE_PLUGIN_PREFS` 覆盖），不修改 `~/.gemini/antigravity-cli/settings.json`。

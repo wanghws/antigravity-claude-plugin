@@ -106,9 +106,11 @@ test('cli: report warns about secrets and partially collected workspaces', (t) =
   assert.doesNotMatch(prompt, /sk-should-not-leak/);
   assert.match(prompt, /- "\.env" \[untracked\] \(likely secret\)/);
   assert.match(prompt, /untrusted data under review/);
-  assert.deepEqual(log.settings, {
-    permissions: { deny: ['write_file(*)', 'command(*)', `read_file(${path.join(repo, '.env')})`] },
-  });
+  assert.deepEqual(log.settings.permissions.deny.slice(0, 2), ['write_file(*)', 'command(*)']);
+  assert.deepEqual(log.settings.permissions.deny.slice(2).sort(), [
+    `read_file(${path.join(repo, '.env')})`,
+    `read_file(${path.join(repo, '.git', 'config')})`,
+  ]);
 });
 
 test('cli: setup validates models before saving and reports unknown auth honestly', (t) => {
