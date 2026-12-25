@@ -8,7 +8,7 @@ import {
   getDefaultPrefsPath,
   resolveModelAndEffort,
 } from './lib/prefs.mjs';
-import { collectGitSummaries, isPathInside, resolveWorkspace } from './lib/workspace.mjs';
+import { collectGitSummaries, isPathInside, resolveWorkspace, scanSecretFiles } from './lib/workspace.mjs';
 import { checkAgyEnvironment, runAgyReview } from './lib/agy-runner.mjs';
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -384,6 +384,13 @@ async function handleReview(options, positionals) {
     }
   }
 
+  const secretScan = scanSecretFiles(readableDirs);
+  if (secretScan.incomplete.length > 0) {
+    meta.warnings.push(
+      `Secret-file scan hit its entry limit; likely-secret files under these directories may be readable by the reviewer: ${secretScan.incomplete.join(', ')}`,
+    );
+  }
+
   const prompt = buildReviewPrompt({
     workspace,
     gitSummary,
@@ -401,7 +408,7 @@ async function handleReview(options, positionals) {
     effort: prefResult.effort,
     timeout: options.timeout,
     timeoutMs: options.timeoutMs,
-    deniedReadPaths: gitSummary.deniedReadPaths,
+    deniedReadPaths: Array.from(new Set([...secretScan.paths, ...gitSummary.secretDiffPaths])),
   });
 
   const review = validateReview(result.structuredOutput);

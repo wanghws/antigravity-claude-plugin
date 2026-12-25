@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-A Claude Code plugin (`agy`) that exposes `/agy:review` and `/agy:setup`, which shell out to the user's locally installed, unmodified Google Antigravity CLI (`agy`) to run headless, read-only code reviews. Zero dependencies: Node built-ins only, ESM (`.mjs`), Node >= 18.18.0. README and UI-facing docs are in Chinese; code, prompts, and CLI output are in English.
+A Claude Code plugin (`agy`) that exposes `/agy:review` and `/agy:setup`, which shell out to the user's locally installed, unmodified Google Antigravity CLI (`agy`) to run headless, read-only code reviews. Zero dependencies: Node built-ins only, ESM (`.mjs`), Node >= 18.18.0. `README.md` is English and `README.zh-CN.md` is Chinese; keep both in sync. Code, prompts, and CLI output are in English.
 
 ## Commands
 
@@ -35,7 +35,7 @@ Verified against the installed `agy`; changing one piece usually means changing 
 - Invocation: `--mode plan --input-format stream-json --output-format stream-json --json-schema <schema>`; stdin carries one line `{"event":"user","message":{"content":"<prompt>"}}`. The prompt never goes in argv, which avoids per-argument length limits.
 - No allow-rule override. By default headless agy can read inside its workspace (`cwd` + `--add-dir`) and **denies reads outside it, which ends the turn with `status: SUCCESS` but no `structured_output`**. That is why repo roots of subdirectory workspaces are added as extra `--add-dir`s, and why a missing or schema-invalid `structured_output` is always a failure.
 - Every run passes a temporary `--settings` file denying `write_file(*)` and `command(*)`. Plan mode alone is not enough: the agent can call `exit_plan_mode` on its own, and the user's saved agy allow rules would then let writes and commands through. Deny beats an allow for the same target.
-- Likely-secret files (tracked, untracked, gitignored, or renamed from a secret name) are added to that file as `read_file(<absolute path>)` deny rules. Only exact paths work; agy ignores `**` globs in these rules. A deny-rule hit does not end the turn. Session rules merge with the user's saved rules instead of replacing them.
+- That file also gets `read_file(<absolute path>)` deny rules for likely-secret files. They come from `scanSecretFiles`, a bounded filesystem walk over every directory agy can read: gitignored, nested-repo, and non-git dirs included, `.git` and symlinked dirs skipped. If the walk hits its cap, the report warns. Paths taint-tracked through renames across diff sections are added too (`collectSecretTaintedPaths`). Only exact paths work; agy ignores `**` globs in these rules. A deny-rule hit does not end the turn. Session rules merge with the user's saved rules instead of replacing them.
 - A run succeeds only if `status === 'SUCCESS'`, there is no `finished_reason` (`print_timeout`, `interrupted`, `error`), and the exit code is 0.
 - When signed out, agy fails fast with `authentication required` on stderr and in `result.error`. Auth detection must match agy's actual phrases, not bare words like `login`.
 - The agent cannot run commands, so all git context is pre-computed in Node and embedded in the prompt. New context the reviewer needs belongs in `workspace.mjs`.

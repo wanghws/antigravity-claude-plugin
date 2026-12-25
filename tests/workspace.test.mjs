@@ -9,6 +9,7 @@ import {
   parseNameStatus,
   parseStatusEntries,
   resolveWorkspace,
+  scanSecretFiles,
 } from '../scripts/lib/workspace.mjs';
 import { git, initGitRepo, useTempDir, writeFile } from './helpers.mjs';
 
@@ -136,9 +137,53 @@ test('workspace: likely secrets and symlinks are never embedded, tracked or untr
     'link.txt': 'symlink',
   });
   assert.deepEqual(
-    [...summary.deniedReadPaths].sort(),
-    ['.env', 'certs/notes.txt', 'config/.env', 'deploy/id_ed25519', 'local.env'].map((p) => path.join(repo, p)).sort(),
+    [...summary.secretDiffPaths].sort(),
+    ['.env', 'certs/notes.txt', 'certs/server.pem', 'config/.env', 'deploy/id_ed25519'].map((p) => path.join(repo, p)).sort(),
   );
+});
+
+test('workspace: a file renamed from a secret stays hidden in later sections', (t) => {
+  const repo = useTempDir(t, 'agy-taint-');
+  initGitRepo(repo);
+  writeFile(repo, '.env', 'API_KEY=sk-original\nA=1\nB=2\n');
+  git(repo, 'add', '-A');
+  git(repo, 'commit', '-m', 'env');
+  git(repo, 'mv', '.env', 'notes.txt');
+  writeFile(repo, 'notes.txt', 'API_KEY=sk-original\nA=1\nB=2\nNEW=sk-unstaged\n');
+
+  const summary = collectGitSummaries([repo]);
+  assert.doesNotMatch(embeddedText(summary), /sk-original|sk-unstaged/);
+  assert.deepEqual(
+    summary.skipped.map((item) => `${item.section}:${item.path}`).sort(),
+    ['staged:.env -> notes.txt', 'unstaged:notes.txt'],
+  );
+  assert.ok(summary.secretDiffPaths.includes(path.join(repo, 'notes.txt')));
+});
+
+test('workspace: secret scan covers ignored dirs, nested repos, and non-git dirs', (t) => {
+  const tmp = useTempDir(t, 'agy-scan-');
+  const repo = path.join(tmp, 'repo');
+  const plain = path.join(tmp, 'plain');
+  initGitRepo(repo);
+  writeFile(repo, '.gitignore', 'private/\n');
+  writeFile(repo, 'private/deep/prod.env', 'X=1\n');
+  initGitRepo(path.join(repo, 'vendor', 'inner'));
+  writeFile(repo, 'vendor/inner/.env', 'X=1\n');
+  writeFile(repo, '.git/leftover.env', 'X=1\n');
+  writeFile(plain, 'keys/server.pem', 'X\n');
+  writeFile(tmp, 'linked/.env', 'X=1\n');
+  fs.symlinkSync(path.join(tmp, 'linked'), path.join(repo, 'link-dir'));
+
+  const scan = scanSecretFiles([repo, path.join(repo, 'vendor'), plain]);
+  assert.deepEqual(scan.paths.sort(), [
+    path.join(plain, 'keys/server.pem'),
+    path.join(repo, 'private/deep/prod.env'),
+    path.join(repo, 'vendor/inner/.env'),
+  ].sort());
+  assert.deepEqual(scan.incomplete, []);
+
+  const capped = scanSecretFiles([repo, plain], { maxEntries: 3 });
+  assert.deepEqual(capped.incomplete, [repo, plain]);
 });
 
 test('workspace: secret path detection', () => {
