@@ -1,0 +1,14 @@
+{
+  "name": "antigravity-claude-plugin",
+  "description": "Local marketplace for the Antigravity (agy) headless code review plugin for Claude Code.",
+  "owner": {
+    "name": "antigravity-claude-plugin"
+  },
+  "plugins": [
+    {
+      "name": "agy",
+      "description": "Headless Antigravity (agy) code review plugin for Claude Code",
+      "source": "./"
+    }
+  ]
+}

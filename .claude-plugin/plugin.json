@@ -1,0 +1,10 @@
+{
+  "name": "agy",
+  "version": "0.1.0",
+  "description": "Run Google Antigravity CLI (agy) read-only headless code reviews inside Claude Code with remembered model/effort settings and multi-directory workspace support.",
+  "author": {
+    "name": "antigravity-claude-plugin"
+  },
+  "license": "MIT",
+  "keywords": ["antigravity", "agy", "code-review", "claude-code"]
+}
